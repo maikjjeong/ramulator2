@@ -29,6 +29,7 @@ struct MemSpec {
     uint64_t tWR;
     uint64_t tRP;
     uint64_t tRFC;  // all-bank refresh cycle time (cycles); 0 = refresh energy not modeled
+    uint64_t tRFCpb;  // per-bank refresh cycle time (controller cycles)
     uint64_t tBurst;
   };
 
@@ -43,6 +44,9 @@ struct MemSpec {
     double iDD4R;
     double iDD4W;
     double iDD5B = 0.0;  // all-bank refresh burst current; 0 = refresh energy not modeled
+    // REFpb extension: explicit incremental pJ per REFpb, above active-like background.
+    // -1 means no coefficient supplied; REFpb then fails rather than silently costing zero.
+    double refpb_energy_pJ = -1.0;
 
     std::vector<double> bankgroup_scaling_factors;  // to account for variation between bankgroups
     std::vector<double> bank_scaling_factors;       // to account for variation between banks

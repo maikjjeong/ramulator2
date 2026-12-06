@@ -165,6 +165,27 @@ class ControllerUnderTest:
         self.history.extend(issued)
         return issued
 
+    def replay_at(self, clk: int, commands) -> list[IssuedCommand]:
+        """Issue exact commands at clk, validating device timing but not bus arbitration.
+
+        This mode bypasses scheduling and cannot be mixed with tick/queue APIs.
+        Empty command lists advance plugin time while preserving bank state.
+        """
+        issued = [
+            IssuedCommand(
+                clk=item["clk"], command=item["command"],
+                addr_vec=list(item["addr_vec"]), type_id=item["type_id"],
+                source_id=item["source_id"],
+            )
+            for item in self._cpp.replay_at(clk, list(commands))
+        ]
+        self.history.extend(issued)
+        return issued
+
+    def snapshot_stats(self):
+        """Refresh statistics at the current clock without finalizing the replay."""
+        return self._cpp.snapshot_stats()
+
     def is_idle(self) -> bool:
         return self._cpp.is_idle()
 

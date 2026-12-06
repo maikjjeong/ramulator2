@@ -5,6 +5,7 @@ with static data as the IDD4R/IDD4W reference.
 """
 
 import copy
+import math
 
 # Ayna's device characterization for each Ramulator DRAM standard. The plugin uses the entry for its
 # controller's standard: fixed currents characterized at "rate", or, with "rate_scaling", Ayna's
@@ -65,7 +66,7 @@ DATA_PATTERN = {
 ELECTRICAL_FIELDS = ("vDD", "vDDQ", "iDD0", "iDD2N", "iDD3N1", "iDD3N16", "iDD4R", "iDD4W", "iDD5B")
 
 
-def ayna_power(*, data_pattern=None, variation=False, **overrides):
+def ayna_power(*, data_pattern=None, variation=False, refpb_energy_pJ=None, **overrides):
     """The ``power`` config of ``ramulator.controller_plugin.Ayna``.
 
     The plugin reads the DRAM standard and data rate from its controller and picks the matching
@@ -74,8 +75,18 @@ def ayna_power(*, data_pattern=None, variation=False, **overrides):
     Args:
         data_pattern: a ``DataPattern`` with the data-activity knobs (default: uniform-random data).
         variation: apply Ayna's measured per-bank-group and per-bank factors (HBM2 only).
+        refpb_energy_pJ: explicit extra energy per complete REFpb command, in pJ, above
+            active-like background. Nonnegative finite value; no measured default is assumed.
+            Omitting it makes REFpb an error. Energy is integrated uniformly over tRFCpb,
+            with additive overlap across banks (explicit model assumptions).
         **overrides: electrical fields (e.g. ``iDD4R=...``) or data-pattern fields to override.
     """
+    if refpb_energy_pJ is not None:
+        if isinstance(refpb_energy_pJ, bool):
+            raise ValueError("refpb_energy_pJ must be a finite nonnegative number")
+        refpb_energy_pJ = float(refpb_energy_pJ)
+        if not math.isfinite(refpb_energy_pJ) or refpb_energy_pJ < 0:
+            raise ValueError("refpb_energy_pJ must be a finite nonnegative number")
     data = copy.deepcopy(DATA_PATTERN)
     if data_pattern is not None:
         data.update(data_pattern.knobs())
@@ -87,9 +98,12 @@ def ayna_power(*, data_pattern=None, variation=False, **overrides):
             data[key] = value
         else:
             raise ValueError(f"Unknown Ayna power field '{key}'")
-    return {
+    result = {
         "standards": copy.deepcopy(STANDARDS),
         "dataPattern": data,
         "variation": variation,
         "overrides": electrical,
     }
+    if refpb_energy_pJ is not None:
+        result["refpb_energy_pJ"] = refpb_energy_pJ
+    return result

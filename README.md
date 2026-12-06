@@ -1,3 +1,13 @@
+# Ramulator 2.1 (Fork: Ayna `REFpb` & Sufficient-Statistics Power Extension)
+
+> **Fork Notice:** This public fork of [CMU-SAFARI/ramulator2](https://github.com/CMU-SAFARI/ramulator2) adds **parameterized per-bank refresh (`REFpb`) power accounting**, **observed-interval refresh energy integration**, and **sufficient-statistics (`basis_*`) export** to the built-in Ayna HBM power plugin.
+>
+> - **Full extension documentation, API usage, and modeling assumptions:** [`docs/ayna-refpb-extension.md`](docs/ayna-refpb-extension.md)
+> - **Key additions:** `ayna_power(refpb_energy_pJ=...)`, `E_ref_PB` + `ref_pb_*` / `ref_ab_*` observed-interval stats, `basis_*` counters for exact offline re-evaluation, and unit tests in `tests/power/test_ayna_refpb_energy.py` and `tests/power/test_ayna_power_basis.py`.
+> - **Disclaimer:** No measured HBM3 `REFpb` current is hardcoded; `refpb_energy_pJ` is an explicit user-supplied parameter for sensitivity analysis. Upstream MIT (`LICENSE`) and BSD-3-Clause (`src/ramulator/power/hbm/LICENSE`) notices are preserved unchanged.
+
+---
+
 # Ramulator 2.1 User Guide
 
 - [1. Overview](#1-overview)

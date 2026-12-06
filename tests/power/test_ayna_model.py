@@ -296,16 +296,34 @@ def _mkdir(path):
     return str(path)
 
 
-def test_unmodelled_commands_are_counted():
+def test_refpb_requires_an_explicit_energy_coefficient():
+    # REFpb extension: unknown REFpb energy must not be silently omitted.
     dut = cs.ControllerUnderTest.make_hbm34(
         _hbm3(),
         refresh_manager=ramulator.refresh_manager.HBM34PerBankRefresh(),
         controller_plugins=[_ayna()],
     )
-    _tick(dut, 20000)
+    with pytest.raises(RuntimeError, match="REFpb requires explicit refpb_energy_pJ"):
+        _tick(dut, 20000)
+
+
+@pytest.mark.parametrize("command", ["RFMab", "RFMpb"])
+def test_unmodelled_commands_are_counted(command):
+    # REFpb is modeled with an explicit coefficient; RFM remains unsupported.
+    dut = cs.ControllerUnderTest.make_hbm34(_hbm3(), controller_plugins=[_ayna()])
+    all_bank = command == "RFMab"
+    target = dut.addr_vec(
+        Channel=0, PseudoChannel=0,
+        Sid=dut.ALL if all_bank else 0,
+        BankGroup=dut.ALL if all_bank else 0,
+        Bank=dut.ALL if all_bank else 0,
+        Row=dut.ALL, Column=dut.ALL,
+    )
+    dut.priority_send(command, target)
+    _tick(dut, 40)
     stats = _ayna_stats(dut.stats())
-    assert stats["unmodelled_commands"] > 0
-    assert stats["E_ref_AB"] == 0.0
+    assert stats["unmodelled_commands"] == 1
+    assert stats["E_ref_AB"] == stats["E_ref_PB"] == 0.0
 
 
 def test_timing_that_breaks_the_model_is_rejected():

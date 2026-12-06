@@ -33,6 +33,7 @@ _BREAKDOWN = [
     "E_pre_RDA",
     "E_pre_WRA",
     "E_ref_AB",
+    "E_ref_PB",
 ]
 
 
@@ -57,7 +58,7 @@ def summarize(stats):
                     avg_power_mW=plugin["avg_power_mW"],
                     cycles=plugin["cycles"],
                     domain_energy_pJ=list(plugin["domain_E_total"]),
-                    breakdown_pJ={k: plugin[k] for k in _BREAKDOWN},
+                    breakdown_pJ={k: plugin.get(k, 0.0) if k == "E_ref_PB" else plugin[k] for k in _BREAKDOWN},
                     bytes_transferred=served * plugin["tx_bytes"],
                 )
             )

@@ -80,6 +80,7 @@ target_link_libraries(
   ramulator
   PRIVATE fmt::fmt
   PRIVATE yaml-cpp::yaml-cpp
+  PRIVATE ${CMAKE_DL_LIBS}
 )
 
 add_subdirectory(src/ramulator)

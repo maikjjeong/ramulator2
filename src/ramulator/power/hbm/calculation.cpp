@@ -3,8 +3,9 @@
 // Copyright (c) 2022, Technische Universität Kaiserslautern, Fraunhofer IESE
 // BSD 3-Clause License, see LICENSE in this directory.
 //
-// The HBM2 and HBM3 energy formulas, unchanged. Sources: standards/hbm2/core_calculation_HBM2.cpp,
-// standards/hbm3/core_calculation_HBM3.cpp. The only edits: calcEnergy() takes the memspec and the
+// The HBM2 and HBM3 formulas, extended for observed refresh intervals and an explicit REFpb
+// incremental-energy coefficient. Sources: standards/hbm2/core_calculation_HBM2.cpp,
+// standards/hbm3/core_calculation_HBM3.cpp. calcEnergy() takes the memspec and the
 // window stats as arguments (upstream reads them from the DRAM object), and `dram.memSpec.` reads
 // `memSpec.`. HBM4 runs on the HBM3 formulas, as in Ayna.
 
@@ -160,7 +161,12 @@ namespace Ramulator::ayna {
             // back-to-back REFA loop draws exactly IDD5B.
             if (IDD5B > 0.0 && t_RFC > 0.0)
                 energy.bank_energy[b].E_ref_AB +=
-                    (1.0 / B) * VDD * (IDD5B - IDD3N16) * t_RFC * bank.counter.refAllBank;
+                    (1.0 / B) * VDD * (IDD5B - IDD3N16) * (bank.cycles.refAB * t_CK);
+            // Constant extra power during REFpb; completed and partial intervals use
+            // the same observed-cycle integral. Overlapping banks add linearly.
+            if (memSpec.memPowerSpec.refpb_energy_pJ >= 0.0 && memSpec.memTimingSpec.tRFCpb > 0)
+                energy.bank_energy[b].E_ref_PB += memSpec.memPowerSpec.refpb_energy_pJ *
+                    (double(bank.cycles.refPB) / memSpec.memTimingSpec.tRFCpb);
         }
 
         // Shared base active-standby energy: (IDD3N1 - delta_bg_act) over the time the
@@ -330,7 +336,12 @@ namespace Ramulator::ayna {
 
             if (IDD5B > 0.0 && t_RFC > 0.0)
                 energy.bank_energy[b].E_ref_AB +=
-                    E_ref_ab(B, VDD, IDD5B, IDD3N16, t_RFC, bank.counter.refAllBank);
+                    E_ref_ab(B, VDD, IDD5B, IDD3N16, bank.cycles.refAB * t_CK, 1);
+            // The explicit REFpb coefficient is incremental to the active-like background.
+            // Uniform power over tRFCpb and additive simultaneous banks are model assumptions.
+            if (memSpec.memPowerSpec.refpb_energy_pJ >= 0.0 && memSpec.memTimingSpec.tRFCpb > 0)
+                energy.bank_energy[b].E_ref_PB += memSpec.memPowerSpec.refpb_energy_pJ *
+                    (double(bank.cycles.refPB) / memSpec.memTimingSpec.tRFCpb);
         }
 
         // Shared base active-standby energy while at least one bank is active; the

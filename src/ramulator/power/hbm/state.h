@@ -3,7 +3,7 @@
 // Copyright (c) 2022, Technische Universität Kaiserslautern, Fraunhofer IESE
 // BSD 3-Clause License, see LICENSE in this directory.
 //
-// The state variables Ayna's HBM model keeps per bank and per pseudo-channel, unchanged.
+// Ayna bank/pseudo-channel state, extended with observed AB/PB refresh intervals.
 // Sources: util/cycle_stats.h, data/stats.h, dram/Bank.h, dram/Rank.h.
 
 #ifndef RAMULATOR_POWER_HBM_STATE_H
@@ -94,8 +94,8 @@ class interval_counter {
 using interval_t = interval_counter<uint64_t>;
 
 // data/stats.h — the counters and cycle counts the HBM handlers and formulas use.
-// Not ported (no HBM handler or formula reads them): the per-bank, same-bank and two-bank
-// refresh counters, power-down and self-refresh cycles, pre/postamble and bus statistics.
+// This extension adds per-bank refresh counts and separate observed AB/PB busy cycles.
+// Power-down/self-refresh cycles and pre/postamble/bus statistics remain unmodeled.
 struct CycleStats {
   struct command_stats_t {
     uint64_t act = 0;
@@ -103,6 +103,7 @@ struct CycleStats {
     uint64_t reads = 0;
     uint64_t writes = 0;
     uint64_t refAllBank = 0;
+    uint64_t refPerBank = 0;
     uint64_t readAuto = 0;
     uint64_t writeAuto = 0;
   } counter;
@@ -111,6 +112,8 @@ struct CycleStats {
     uint64_t act = 0;
     uint64_t pre = 0;
     uint64_t ref = 0;
+    uint64_t refAB = 0;
+    uint64_t refPB = 0;
     uint64_t activeTime() const {
       return act;
     };
@@ -136,6 +139,8 @@ struct Bank {
   struct {
     interval_t act;
     interval_t ref;
+    interval_t refAB;
+    interval_t refPB;
   } cycles;
 
   BankState bankState = BankState::BANK_PRECHARGED;

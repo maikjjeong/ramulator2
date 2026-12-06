@@ -6,6 +6,7 @@
 // src/ramulator/power/hbm/LICENSE.
 
 #include <algorithm>
+#include <cmath>
 #include <fmt/format.h>
 #include <memory>
 #include <queue>
@@ -37,7 +38,7 @@ namespace Ramulator {
 /// the data rate are read from DRAMSpec. The `power` config carries Ayna's device
 /// characterizations; the plugin uses the one for its DRAM standard, at the speedbin's data rate.
 ///
-/// Ayna's implicit commands (the precharge after RDA/WRA and the end of an all-bank refresh) run
+/// Ayna's implicit commands (the precharge after RDA/WRA and the end of a refresh) run
 /// at their computed time from an event queue on each pseudo-channel, with the same ordering as
 /// upstream's implicit-command queue.
 ///
@@ -48,6 +49,15 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
 
   using timestamp_t = ayna::timestamp_t;
   using Bank = ayna::Bank;
+
+  // Sufficient statistics for reevaluating the uniform-bank Ayna equations.
+  // These use exactly the state/counters consumed by calcCoreEnergy, not a second model.
+  struct BasisStats {
+    uint64_t pc_active_cycles = 0;
+    uint64_t pc_precharged_cycles = 0;
+    uint64_t bank_active_cycles = 0;
+    ayna::CycleStats::command_stats_t counter;
+  };
 
   struct PCExt;
 
@@ -78,9 +88,11 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
     // Stats-window baseline (reset_stats)
     double base_total = 0.0;
     ayna::energy_info_t base_info;
+    ayna::CycleStats base_refresh;  // refresh counts/observed bank cycles at reset
+    BasisStats base_basis;  // same reset window as the native energy and refresh stats
   };
 
-  enum class Role { None, ACT, PRE, PREA, RD, WR, RDA, WRA, REFA };
+  enum class Role { None, ACT, PRE, PREA, RD, WR, RDA, WRA, REFA, REFPB };
   enum class Model { HBM2, HBM3 };
 
   struct PendingCommand {
@@ -134,6 +146,10 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
     t.tWL = spec.get_timing_value("nCWL");
     t.tWR = spec.get_timing_value("nWR");
     t.tRFC = spec.get_timing_value("nRFC");
+    t.tRFCpb = spec.has_command("REFpb") ? spec.get_timing_value("nRFCpb") : 0;
+    if (spec.has_command("REFpb") && t.tRFCpb == 0) {
+      throw std::runtime_error("Ayna: REFpb requires positive nRFCpb");
+    }
 
     m_pc_level = spec.get_level_id("PseudoChannel");
     m_bank_level = spec.get_level_id("Bank");
@@ -165,6 +181,9 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
 
   void on_issue(const Request& req) override {
     const Role role = m_roles[req.command];
+    if (role == Role::REFPB && m_memSpec.memPowerSpec.refpb_energy_pJ < 0.0) {
+      throw std::runtime_error("Ayna: REFpb requires explicit refpb_energy_pJ; no measured coefficient is assumed");
+    }
     if (role == Role::None) {
       count_unmodelled(req.command);
       return;
@@ -191,12 +210,22 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
     const timestamp_t now = m_ctrl->m_clk;
     s_energy = ayna::energy_info_t{};
     s_E_total = 0.0;
+    s_ref_pb_bank_cycles = s_ref_ab_bank_cycles = 0;
+    s_ref_pb_commands = s_ref_ab_commands = 0;
+    s_basis = BasisStats{};
     for_each_pc([&](PCExt& rank) {
       ayna::energy_t energy = calcCoreEnergy(rank, now);
       const double total = energy.total() - rank.base_total;
       s_domain_E_total[rank.node->m_node_id] = total;
       s_E_total += total;
       accumulate(s_energy, energy.total_energy(), rank.base_info);
+      accumulate_basis(s_basis, getBasisStats(rank, now), rank.base_basis);
+      const auto refresh = getRefreshStats(rank, now);
+      s_ref_pb_bank_cycles += refresh.cycles.refPB - rank.base_refresh.cycles.refPB;
+      s_ref_ab_bank_cycles += refresh.cycles.refAB - rank.base_refresh.cycles.refAB;
+      s_ref_pb_commands += refresh.counter.refPerBank - rank.base_refresh.counter.refPerBank;
+      s_ref_ab_commands += (refresh.counter.refAllBank - rank.base_refresh.counter.refAllBank) /
+                          m_memSpec.banksPerPseudoChannel;
     });
     s_cycles = now - m_window_start;
     const double duration_ps = static_cast<double>(s_cycles) * m_memSpec.memTimingSpec.tCK;
@@ -210,6 +239,8 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
       ayna::energy_t energy = calcCoreEnergy(rank, now);
       rank.base_total = energy.total();
       rank.base_info = energy.total_energy();
+      rank.base_refresh = getRefreshStats(rank, now);
+      rank.base_basis = getBasisStats(rank, now);
     });
     s_unmodelled_commands = 0;
     update_stats();
@@ -265,6 +296,15 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
   double s_avg_power_mW = 0.0;
   uint64_t s_cycles = 0;
   uint64_t s_unmodelled_commands = 0;
+  uint64_t s_ref_pb_bank_cycles = 0;
+  uint64_t s_ref_ab_bank_cycles = 0;
+  uint64_t s_ref_pb_commands = 0;
+  uint64_t s_ref_ab_commands = 0;
+  uint64_t s_refresh_model_version = 1;  // observed AB/PB intervals, explicit PB increment
+  uint64_t s_basis_version = 1;
+  uint64_t s_basis_pc_count = 0;
+  bool s_basis_variation = false;
+  BasisStats s_basis;
   std::vector<double> s_domain_E_total;
 
   // ── Setup helpers ────────────────────────────────────────────────────
@@ -334,8 +374,15 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
     p.iDD4R = value("iDD4R", p.iDD4R);
     p.iDD4W = value("iDD4W", p.iDD4W);
     p.iDD5B = value("iDD5B", p.iDD5B);
+    if (const ConfigNode coefficient = power["refpb_energy_pJ"]; coefficient) {
+      p.refpb_energy_pJ = coefficient.as<double>();
+      if (!std::isfinite(p.refpb_energy_pJ) || p.refpb_energy_pJ < 0.0) {
+        throw std::runtime_error("Ayna: refpb_energy_pJ must be finite and nonnegative");
+      }
+    }
 
-    if (power["variation"].as<bool>(false)) {
+    s_basis_variation = power["variation"].as<bool>(false);
+    if (s_basis_variation) {
       const ConfigNode variation = standard["variation"];
       if (!variation) {
         throw std::runtime_error("Ayna has no measured variation factors for " + spec.standard_name);
@@ -357,6 +404,7 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
     m_device->m_root->for_each_at_level(m_pc_level, [&](DRAMNode* pc_node) {
       PCExt& rank = m_pc_ext.attach(pc_node);
       rank.node = pc_node;
+      ++s_basis_pc_count;
       int index = 0;
       pc_node->for_each_at_level(m_bank_level, [&](DRAMNode* bank_node) {
         BankExt& bank = m_bank_ext.attach(bank_node);
@@ -372,6 +420,7 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
     const std::pair<const char*, Role> roles[] = {
         {"ACT", Role::ACT}, {"PREpb", Role::PRE}, {"PREab", Role::PREA}, {"RD", Role::RD},
         {"WR", Role::WR},   {"RDA", Role::RDA},   {"WRA", Role::WRA},    {"REFab", Role::REFA},
+        {"REFpb", Role::REFPB},
     };
     m_roles.assign(spec.command_count, Role::None);
     for (const auto& [name, role] : roles) {
@@ -416,6 +465,7 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
     require("RDA", "ACT", m_memSpec.prechargeOffsetRD, "the RDA auto-precharge offset");
     require("WRA", "ACT", m_memSpec.prechargeOffsetWR, "the WRA auto-precharge offset");
     require("REFab", "ACT", t.tRFC, "tRFC");
+    require("REFpb", "ACT", t.tRFCpb, "tRFCpb");
   }
 
   void register_stats() {
@@ -430,12 +480,47 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
     m_stats.add("E_pre_RDA", s_energy.E_pre_RDA);
     m_stats.add("E_pre_WRA", s_energy.E_pre_WRA);
     m_stats.add("E_ref_AB", s_energy.E_ref_AB);
+    m_stats.add("E_ref_PB", s_energy.E_ref_PB);
+    m_stats.add("ref_pb_bank_cycles", s_ref_pb_bank_cycles);
+    m_stats.add("ref_ab_bank_cycles", s_ref_ab_bank_cycles);
+    m_stats.add("ref_pb_commands", s_ref_pb_commands);
+    m_stats.add("ref_ab_commands", s_ref_ab_commands);
+    m_stats.add("refresh_model_version", s_refresh_model_version);
     m_stats.add("E_total", s_E_total);
     m_stats.add("avg_power_mW", s_avg_power_mW);
     m_stats.add("cycles", s_cycles);
     m_stats.add("unmodelled_commands", s_unmodelled_commands);
     m_stats.add("domain_E_total", s_domain_E_total);
     m_stats.add("tx_bytes", m_tx_bytes);
+
+    // Versioned sufficient-statistics basis. Counters/exposures cover [reset, now],
+    // with command effects counted at completion and all PC/bank exposures summed.
+    // A cycle is one controller tick. Refresh is already included in active cycles.
+    // Aggregate bank counters support exact reevaluation only with variation disabled.
+    m_stats.add("basis_version", s_basis_version);
+    m_stats.add("basis_standard", m_device->m_spec->standard_name);
+    m_stats.add("basis_variation", s_basis_variation);
+    m_stats.add("basis_start_cycle", m_window_start);
+    m_stats.add("basis_pc_count", s_basis_pc_count);
+    m_stats.add("basis_banks_per_pc", m_memSpec.banksPerPseudoChannel);
+    const auto& t = m_memSpec.memTimingSpec;
+    m_stats.add("basis_tick_ps", t.tCK);
+    m_stats.add("basis_tRAS_cycles", t.tRAS);
+    m_stats.add("basis_tRP_cycles", t.tRP);
+    m_stats.add("basis_tBurst_cycles", t.tBurst);
+    m_stats.add("basis_tRFC_cycles", t.tRFC);
+    m_stats.add("basis_tRFCpb_cycles", t.tRFCpb);
+    m_stats.add("basis_pc_active_cycles", s_basis.pc_active_cycles);
+    m_stats.add("basis_pc_precharged_cycles", s_basis.pc_precharged_cycles);
+    m_stats.add("basis_bank_active_cycles", s_basis.bank_active_cycles);
+    m_stats.add("basis_ACT", s_basis.counter.act);
+    m_stats.add("basis_PRE", s_basis.counter.pre);
+    m_stats.add("basis_RD", s_basis.counter.reads);
+    m_stats.add("basis_WR", s_basis.counter.writes);
+    m_stats.add("basis_RDA", s_basis.counter.readAuto);
+    m_stats.add("basis_WRA", s_basis.counter.writeAuto);
+    m_stats.add("basis_ref_ab_bank_cycles", s_ref_ab_bank_cycles);
+    m_stats.add("basis_ref_pb_bank_cycles", s_ref_pb_bank_cycles);
 
     // The electrical characterization in use (V, mA)
     const auto& p = m_memSpec.memPowerSpec;
@@ -448,6 +533,7 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
     m_stats.add("iDD4R", p.iDD4R);
     m_stats.add("iDD4W", p.iDD4W);
     m_stats.add("iDD5B", p.iDD5B);
+    m_stats.add("refpb_energy_pJ", p.refpb_energy_pJ);
   }
 
   // ── State access ─────────────────────────────────────────────────────
@@ -515,6 +601,10 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
           case Role::WRA:
             handleWriteAuto(rank, bank, timestamp);
             break;
+          case Role::REFPB:
+            handleRefreshOnBank(rank, bank, timestamp, m_memSpec.memTimingSpec.tRFCpb,
+                                bank.counter.refPerBank, true);
+            break;
           default:
             break;
         }
@@ -553,6 +643,9 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
           // The implicit command HBM2/HBM3::handleRefreshOnBank queues.
           bank.bankState = Bank::BankState::BANK_PRECHARGED;
           bank.cycles.act.close_interval(t);
+          bank.cycles.ref.close_interval(t);
+          bank.cycles.refAB.close_interval(t);
+          bank.cycles.refPB.close_interval(t);
           if (!isActive(rank, t)) {
             rank.cycles.act.close_interval(t);
           }
@@ -604,9 +697,16 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
     }
   }
 
-  // All-bank refresh: every bank is busy (active-like) for tRFC, then implicitly precharged.
-  void handleRefreshOnBank(PCExt& rank, BankExt& bank, timestamp_t timestamp, uint64_t timing, uint64_t& counter) {
+  // The selected bank is active-like for the refresh duration, then implicitly precharged.
+  // Separate observed intervals avoid charging energy beyond a measurement boundary.
+  void handleRefreshOnBank(PCExt& rank, BankExt& bank, timestamp_t timestamp, uint64_t timing,
+                           uint64_t& counter, bool per_bank = false) {
+    if (bank.cycles.ref.is_open()) {
+      throw std::runtime_error("Ayna: overlapping refresh commands target the same bank");
+    }
     ++counter;
+    bank.cycles.ref.start_interval(timestamp);
+    (per_bank ? bank.cycles.refPB : bank.cycles.refAB).start_interval(timestamp);
     if (!isActive(rank, timestamp)) {
       rank.cycles.act.start_interval(timestamp);
     }
@@ -664,6 +764,8 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
       stats.bank[b].counter = bank.counter;
       stats.bank[b].cycles.act = bank.cycles.act.get_count_at(timestamp);
       stats.bank[b].cycles.ref = bank.cycles.ref.get_count_at(timestamp);
+      stats.bank[b].cycles.refAB = bank.cycles.refAB.get_count_at(timestamp);
+      stats.bank[b].cycles.refPB = bank.cycles.refPB.get_count_at(timestamp);
       stats.bank[b].cycles.pre = simulation_duration - stats.bank[b].cycles.act;
     });
 
@@ -671,6 +773,52 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
     stats.rank_total[0].cycles.pre = simulation_duration - rank.cycles.act.get_count_at(timestamp);
 
     return stats;
+  }
+
+  // Read the same cumulative snapshot as the native energy calculation. PRE includes
+  // implicit auto-precharges; bank activeTime already includes refresh busy intervals.
+  BasisStats getBasisStats(PCExt& rank, timestamp_t timestamp) {
+    const auto stats = getWindowStats(rank, timestamp);
+    BasisStats result;
+    result.pc_active_cycles = stats.rank_total[0].cycles.act;
+    result.pc_precharged_cycles = stats.rank_total[0].cycles.pre;
+    for (const auto& bank : stats.bank) {
+      result.bank_active_cycles += bank.cycles.activeTime();
+      result.counter.act += bank.counter.act;
+      result.counter.pre += bank.counter.pre;
+      result.counter.reads += bank.counter.reads;
+      result.counter.writes += bank.counter.writes;
+      result.counter.readAuto += bank.counter.readAuto;
+      result.counter.writeAuto += bank.counter.writeAuto;
+    }
+    return result;
+  }
+
+  static void accumulate_basis(BasisStats& sum, const BasisStats& value, const BasisStats& base) {
+    sum.pc_active_cycles += value.pc_active_cycles - base.pc_active_cycles;
+    sum.pc_precharged_cycles += value.pc_precharged_cycles - base.pc_precharged_cycles;
+    sum.bank_active_cycles += value.bank_active_cycles - base.bank_active_cycles;
+    sum.counter.act += value.counter.act - base.counter.act;
+    sum.counter.pre += value.counter.pre - base.counter.pre;
+    sum.counter.reads += value.counter.reads - base.counter.reads;
+    sum.counter.writes += value.counter.writes - base.counter.writes;
+    sum.counter.readAuto += value.counter.readAuto - base.counter.readAuto;
+    sum.counter.writeAuto += value.counter.writeAuto - base.counter.writeAuto;
+  }
+
+  // Cumulative refresh counts and bank-cycle exposure, independent of coefficient values.
+  // update_stats/reset_stats difference these snapshots without resetting ongoing intervals.
+  ayna::CycleStats getRefreshStats(PCExt& rank, timestamp_t timestamp) {
+    advance(rank, timestamp);
+    ayna::CycleStats result;
+    rank.node->for_each_at_level(m_bank_level, [&](DRAMNode* node) {
+      const BankExt& bank = bank_ext(node);
+      result.counter.refAllBank += bank.counter.refAllBank;
+      result.counter.refPerBank += bank.counter.refPerBank;
+      result.cycles.refAB += bank.cycles.refAB.get_count_at(timestamp);
+      result.cycles.refPB += bank.cycles.refPB.get_count_at(timestamp);
+    });
+    return result;
   }
 
   // HBM2/HBM3::calcCoreEnergy (HBM4 runs on the HBM3 formulas, as in Ayna)
@@ -696,6 +844,7 @@ class Ayna : public IControllerPlugin, public IPowerModel, public Implementation
     sum.E_pre_RDA += e.E_pre_RDA - base.E_pre_RDA;
     sum.E_pre_WRA += e.E_pre_WRA - base.E_pre_WRA;
     sum.E_ref_AB += e.E_ref_AB - base.E_ref_AB;
+    sum.E_ref_PB += e.E_ref_PB - base.E_ref_PB;
   }
 };
 

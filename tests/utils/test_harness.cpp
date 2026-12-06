@@ -176,6 +176,17 @@ class HarnessMemorySystem final : public IMemorySystem, public Implementation {
   IController* controller() const { return m_controller; }
 
   template <typename T>
+  std::vector<T*> find_components() const {
+    std::vector<T*> result;
+    for (auto* component : m_components) {
+      if (auto* typed = dynamic_cast<T*>(component)) {
+        result.push_back(typed);
+      }
+    }
+    return result;
+  }
+
+  template <typename T>
   T* find_component() const {
     for (auto* component : m_components) {
       if (auto* typed = dynamic_cast<T*>(component)) {
@@ -249,6 +260,7 @@ class ControllerUnderTestCpp {
       throw std::runtime_error("ControllerUnderTest requires a ControllerBase-derived controller");
     }
 
+    m_replay_plugins = m_memory_system->find_components<IControllerPlugin>();
     m_validation_hook = m_memory_system->find_component<IControllerValidationHook>();
     if (!m_validation_hook) {
       throw std::runtime_error("ControllerUnderTest could not find IssuedCommandValidationHook");
@@ -264,6 +276,7 @@ class ControllerUnderTestCpp {
   }
 
   void send_request(int type_id, const AddrVec_t& addr_vec, int source_id) {
+    use_scheduled_mode();
     validate_concrete_addr_vec(addr_vec);
     Request req(addr_vec, type_id);
     req.addr = synthesize_addr(addr_vec);
@@ -295,6 +308,7 @@ class ControllerUnderTestCpp {
   }
 
   void priority_send(const std::string& command_name, const AddrVec_t& addr_vec) {
+    use_scheduled_mode();
     validate_addr_vec_size(spec(), addr_vec);
     int command = spec().get_command_id(command_name);
 
@@ -307,6 +321,7 @@ class ControllerUnderTestCpp {
   }
 
   nb::list tick() {
+    use_scheduled_mode();
     m_memory_system->tick();
 
     nb::list issued;
@@ -330,6 +345,60 @@ class ControllerUnderTestCpp {
     }
 
     return issued;
+  }
+
+  // Exact command feed for model replay, deliberately without controller arbitration.
+  // Device prerequisite/timing checks and existing plugin handlers are unchanged.
+  // No scheduled request or controller tick may be mixed with this mode.
+  nb::list replay_at(Clk_t clk, nb::list commands) {
+    if (m_scheduled_mode) {
+      throw std::runtime_error("Cannot mix exact replay with controller scheduling");
+    }
+    if (clk < 0 || clk < m_controller->m_clk) {
+      throw std::runtime_error("Exact replay clock must be nonnegative and monotonic");
+    }
+    m_replay_mode = true;
+    m_controller->m_clk = clk;
+    for (auto* plugin : m_replay_plugins) plugin->pre_schedule();
+    for (nb::handle item : commands) {
+      nb::dict entry = nb::cast<nb::dict>(item);
+      const auto name = nb::cast<std::string>(entry["command"]);
+      const auto addr = nb::cast<AddrVec_t>(entry["addr_vec"]);
+      validate_addr_vec_size(spec(), addr);
+      const int command = spec().get_command_id(name);
+      auto& device = m_controller_base->m_device;
+      const int preq = device.get_preq_command(command, addr, clk);
+      if (preq != command) {
+        throw std::runtime_error("Exact replay prerequisite mismatch for " + name +
+                                 " at clk=" + std::to_string(clk));
+      }
+      if (!device.check_timing(command, addr, clk)) {
+        throw std::runtime_error("Exact replay timing not ready for " + name +
+                                 " at clk=" + std::to_string(clk));
+      }
+      device.issue_command(command, addr, clk);
+      Request req(addr, Request::Cmd, command);
+      req.command = command;
+      for (auto* plugin : m_replay_plugins) plugin->on_issue(req);
+    }
+    for (auto* plugin : m_replay_plugins) plugin->post_schedule();
+    nb::list issued;
+    for (const auto& rec : m_validation_hook->take_issued_commands_this_tick()) {
+      nb::dict item;
+      item["clk"] = rec.clk;
+      item["command"] = spec().command_names[rec.command];
+      item["addr_vec"] = rec.addr_vec;
+      item["type_id"] = rec.type_id;
+      item["source_id"] = rec.source_id;
+      issued.append(item);
+    }
+    return issued;
+  }
+
+  // Unlike stats(), this snapshot does not finalize/cache the first endpoint.
+  nb::dict snapshot_stats() {
+    m_memory_system->update_stats_recursive();
+    return nb::cast<nb::dict>(confignode_to_py(m_controller->collect_stats()));
   }
 
   bool is_idle() const {
@@ -358,6 +427,16 @@ class ControllerUnderTestCpp {
   size_t m_command_outstanding = 0;
   size_t m_read_completions_pending = 0;
   bool m_stats_finalized = false;
+  bool m_scheduled_mode = false;
+  bool m_replay_mode = false;
+  std::vector<IControllerPlugin*> m_replay_plugins;
+
+  void use_scheduled_mode() {
+    if (m_replay_mode) {
+      throw std::runtime_error("Cannot mix controller scheduling with exact replay");
+    }
+    m_scheduled_mode = true;
+  }
 
   const DRAMSpec& spec() const {
     return *m_controller_base->m_device.m_spec;
@@ -425,6 +504,8 @@ NB_MODULE(_ramulator_test, m) {
            nb::arg("type_id"), nb::arg("addr_vec"), nb::arg("source_id") = 0)
       .def("priority_send", &ControllerUnderTestCpp::priority_send, nb::arg("command"), nb::arg("addr_vec"))
       .def("tick", &ControllerUnderTestCpp::tick)
+      .def("replay_at", &ControllerUnderTestCpp::replay_at, nb::arg("clk"), nb::arg("commands"))
+      .def("snapshot_stats", &ControllerUnderTestCpp::snapshot_stats)
       .def("is_idle", &ControllerUnderTestCpp::is_idle)
       .def("reset_stats", &ControllerUnderTestCpp::reset_stats)
       .def("stats", &ControllerUnderTestCpp::stats);
